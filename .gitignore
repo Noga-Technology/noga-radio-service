@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.log
+# Hub-only files: network key and herdsman state. Never committed.
+network.json
+coordinator_backup.json
+*.backup.json
+database.db
+database.db.backup
+*.env

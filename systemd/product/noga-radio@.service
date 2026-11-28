@@ -1,0 +1,58 @@
+# Product layout (PLAN.md §22 P1a, docs/product-layout.md): one radio instance per coordinator, a system unit
+# with its own system user. Linked from /etc/systemd/system/ to /opt/noga/radio-service/current/systemd/product/,
+# so it changes with the release. labhub keeps its user units (../noga-radio@.service); this file is not used there.
+[Unit]
+Description=NOGA radio service %i (Zigbee coordinator over the port in /etc/noga/radio/%i.env, raw frame stream)
+# An instance exists only where first boot or the owner configured one: no env file, no start.
+ConditionPathExists=/etc/noga/radio/%i.env
+After=local-fs.target
+
+[Service]
+Type=simple
+User=noga-radio
+Group=noga-radio
+SupplementaryGroups=dialout
+# NOGA_RADIO_PORT only (e.g. /dev/serial/by-id/usb-…, or tcp://<host>:<port>).
+EnvironmentFile=/etc/noga/radio/%i.env
+Environment=NOGA_PRODUCT=1
+# SABBATH-RECORDS-CLOSED-1 (os #654; SABBATH-PILOT-SCOPE-1 piece 5, layer 1): the directory on disk by a variable only
+# a build of that design reads; NOGA_RADIO_DATA, which every build reads, in memory under the runtime directory (a
+# tmpfs), made 0700 by the service and removed after every stop (ExecStopPost). An older build under this unit finds
+# no network.json there, exits 78 and forms nothing.
+Environment=NOGA_RADIO_STATE=/var/lib/noga/radio/%i
+Environment=NOGA_RADIO_DATA=/run/noga/radio/mem-%i
+Environment=NOGA_RADIO_INSTANCE=%i
+Environment=NOGA_RADIO_SOCKET=/run/noga/radio/noga-radio-%i.sock
+# The socket 0660 in a 0750 directory, group noga-radio: core (user noga-core) is in that group; the cloud
+# link is not.
+Environment=NOGA_RADIO_SOCKET_MODE=0660
+# §28 H3 D-10: backup_create (the network key) answers only this user, by the socket's peer credentials; the group is not enough.
+Environment=NOGA_RADIO_BACKUP_USER=noga-core
+WorkingDirectory=/var/lib/noga/radio/%i
+ExecStart=/opt/noga/node/current/bin/node /opt/noga/radio-service/current/dist/cli.js serve
+ExecStopPost=/bin/rm -rf --one-file-system /run/noga/radio/mem-%i
+StateDirectory=noga/radio/%i
+StateDirectoryMode=0700
+RuntimeDirectory=noga/radio
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+# No log at all, no core dump, no swap (layer 1).
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+MemorySwapMax=0
+# Keys, backup and database are readable by noga-radio only.
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=5
+# 78 = no network config, or a configuration the service refuses: never a retry loop.
+RestartPreventExitStatus=78
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

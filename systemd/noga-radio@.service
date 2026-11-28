@@ -1,0 +1,37 @@
+[Unit]
+Description=NOGA radio service %i (Zigbee coordinator over the port in its env file, raw frame stream)
+
+[Service]
+Type=simple
+WorkingDirectory=%h/noga-os
+ExecStart=%h/.local/node/bin/node %h/noga-os/packages/radio-service/dist/cli.js serve
+# Hub state, never shipped by the deploy: holds NOGA_RADIO_PORT (e.g. tcp://<host>:<port>) and, since §23, optionally
+# NOGA_RADIO_ADAPTER (zstack when unset; ember, deconz) and for ember/deconz NOGA_RADIO_BAUD, NOGA_RADIO_RTSCTS.
+# §26 A3: zstack unless the env file names another adapter (systemd lets EnvironmentFile= override Environment=),
+# so labhub's eth1 (a CC2652 over TCP) stays on zstack and its env file is kept as it is.
+Environment=NOGA_RADIO_ADAPTER=zstack
+EnvironmentFile=%h/.config/noga-radio/%i.env
+# SABBATH-RECORDS-CLOSED-1 (os #654; SABBATH-PILOT-SCOPE-1 piece 5, layer 1): the directory on disk by a variable only
+# a build of that design reads; NOGA_RADIO_DATA, which every build reads, in memory (the runtime directory, a tmpfs,
+# removed when the unit stops). An env file that sets NOGA_RADIO_DATA to a directory on disk is refused at start.
+Environment=NOGA_RADIO_STATE=%h/.local/share/noga-radio/%i
+Environment=NOGA_RADIO_DATA=%t/noga-radio-mem-%i
+Environment=NOGA_RADIO_INSTANCE=%i
+Environment=NOGA_RADIO_SOCKET=%t/noga-radio-%i.sock
+RuntimeDirectory=noga-radio-mem-%i
+RuntimeDirectoryMode=0700
+# No log at all, no core dump, no swap (layer 1).
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+MemorySwapMax=0
+# Keys, backup and database are readable by user noga only.
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# 78 = no network config, or a configuration the service refuses: never a retry loop.
+RestartPreventExitStatus=78
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
