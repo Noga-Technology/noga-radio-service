@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test dist/*.test.js"
+    "test": "node src/run-compiled-tests.mjs \"dist/**/*.test.js\""
   },
   "dependencies": {
     "zigbee-herdsman": "11.1.1"
