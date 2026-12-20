@@ -15,6 +15,10 @@
 // or one of the faults of REVIEW-663 F1 (os #687), each of which the service must meet by failing closed:
 //   enospc:<trigger>[:<n>]  the state store's save at that trigger fails (ENOSPC) from its n-th call on (default the first)
 //   dbsave_fails            herdsman's databaseSave throws once the service has started (the model cannot reach memory)
+//
+// or a synthetic Z-Stack startup fault (RAD-01B). With no fault the adapter resumes as usual.
+//   port_busy     Adapter.start() rejects with EBUSY
+//   port_missing  Adapter.start() rejects with ENOENT
 
 import { createRequire } from "node:module";
 import { Socket } from "node:net";
@@ -89,8 +93,13 @@ const AdapterModule = req("zigbee-herdsman/dist/adapter/adapter.js") as { Adapte
 /** herdsman's logger as the service set it: looked up at each call (setLogger replaces the module's export). */
 const loggerModule = req("zigbee-herdsman/dist/utils/logger") as { logger: { error: (m: string, ns: string) => void } };
 let adapter: FakeAdapter | null = null;
+const startError = control === "port_busy" ? "EBUSY" : control === "port_missing" ? "ENOENT" : undefined;
 AdapterModule.Adapter.create = async () => {
-    adapter = new FakeAdapter(Number(process.env.NOGA_TEST_FRAME_COUNTER ?? FRAME_COUNTER_START), process.env.NOGA_TEST_COORD_IEEE || undefined);
+    adapter = new FakeAdapter(
+        Number(process.env.NOGA_TEST_FRAME_COUNTER ?? FRAME_COUNTER_START),
+        process.env.NOGA_TEST_COORD_IEEE || undefined,
+        startError,
+    );
     return adapter;
 };
 
@@ -141,7 +150,7 @@ if (control === "disk_path") {
         if (armed) throw Object.assign(new Error("no space left on device (synthetic)"), { code: "ENOSPC" });
         return databaseSave.apply(this, a);
     };
-} else if (control !== "none") {
+} else if (control !== "none" && !startError) {
     process.stderr.write(`unknown control ${control}\n`);
     process.exit(2);
 }
