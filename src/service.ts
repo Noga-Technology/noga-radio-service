@@ -242,12 +242,16 @@ export async function serve(): Promise<void> {
     });
 
     let started: string | null = null;
+    // No later command, pairing event or clean stop may flush a partial edit while
+    // failClosed is waiting for the refusal to reach its socket.
+    let restarting = false;
 
     /**
      * The library's copies to disk, closed, at one of the four triggers (state-store.ts). False when they were not saved;
      * the failure is an event, and every caller acts on the false (REVIEW-663 F1: an event is not a refusal).
      */
     function persist(trigger: Trigger, o: { onlyAbsent?: boolean } = {}): boolean {
+        if (restarting) return false;
         try {
             store.persist(trigger, o);
             return true;
@@ -283,6 +287,7 @@ export async function serve(): Promise<void> {
      * still lists the device, as the reply said. It never goes on with a memory the disk does not hold.
      */
     function failClosed(sock: Socket, op: "leave" | "forget", line: Line): void {
+        restarting = true;
         ev("command", { op, result: "refused" });
         ev("service_stop", { reason: "exit", exit_code: EXIT_NOT_SAVED });
         const exit = (): never => process.exit(EXIT_NOT_SAVED);
@@ -339,6 +344,10 @@ export async function serve(): Promise<void> {
     });
 
     async function handle(sock: Socket, text: string): Promise<void> {
+        if (restarting) {
+            sock.end();
+            return;
+        }
         let req: { op?: string; seconds?: unknown } & Record<string, unknown>;
         try { req = JSON.parse(text); } catch { return reply(sock, { type: "reply", ok: false, error: "not json" }); }
         const op = (RADIO_OPS as readonly string[]).includes(req.op as string) ? req.op as (typeof RADIO_OPS)[number] : null;
@@ -456,21 +465,35 @@ export async function serve(): Promise<void> {
                         return reply(sock, { type: "reply", op: "forget", ok: false, ieee: req.ieee ?? null, error: parsed.error });
                     }
                     if (!save("command")) return refusedUnsaved(sock, "forget");
-                    const request = emit({ type: "command", op: "forget", ieee: parsed.device.ieee, nwk: parsed.device.nwk });
+                    const ieee = "absent" in parsed ? parsed.absent : parsed.device.ieee;
+                    const request = emit({ type: "command", op: "forget", ieee, nwk: "absent" in parsed ? null : parsed.device.nwk });
                     try {
-                        controller.getDeviceByIeeeAddr(parsed.device.ieee)!.removeFromDatabase();
+                        const device = controller.getDeviceByIeeeAddr(ieee);
+                        // Peer endpoints own their outgoing bindings. Edit only the local copies,
+                        // including unresolved targets. An over-the-air unbind would send a frame.
+                        for (const peer of controller.getDevicesIterator()) {
+                            if (peer === device) continue;
+                            for (const ep of peer.endpoints) {
+                                const binds = ep.toDatabaseRecord().binds as Parameters<typeof ep.saveBindings>[0];
+                                const keep = binds.filter(b => b.type !== "endpoint" || b.deviceIeeeAddress !== ieee);
+                                if (keep.length !== binds.length) ep.saveBindings(keep);
+                            }
+                        }
+                        device?.removeFromDatabase(true); // discard the cached pairing as well
+                        pairing.delete(ieee);
                     } catch (e) {
                         emit({ type: "error", where: "op forget", message: (e as Error).message, request_seq: request.seq });
                         ev("error", { where: "op_forget", code: "forget_failed" });
-                        save("command");
-                        ev("command", { op: "forget", result: "refused" });
-                        return reply(sock, { type: "reply", op: "forget", ok: false, request, ieee: parsed.device.ieee, error: (e as Error).message });
+                        // A peer or group may already have changed in herdsman's memory copy.
+                        // Discard it and restart from the pre-command save.
+                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee, frames_sent: 0, saved: false, error: "local edit failed; restarting from the pre-command database" });
                     }
                     if (!save("command")) {
-                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee: parsed.device.ieee, frames_sent: 0, saved: false, error: NOT_SAVED_AFTER });
+                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee, frames_sent: 0, saved: false, error: NOT_SAVED_AFTER });
                     }
                     ev("command", { op: "forget", result: "ok" });
-                    return reply(sock, { type: "reply", op: "forget", ok: true, request, ieee: parsed.device.ieee, removed_from_database: true, frames_sent: 0 });
+                    const result = "absent" in parsed ? { already_absent: true, saved: true } : { removed_from_database: true };
+                    return reply(sock, { type: "reply", op: "forget", ok: true, request, ieee, ...result, frames_sent: 0 });
                 }
                 case "zdo": {
                     // F2: one ZDO request through herdsman's own ZDO path (adapter.sendZdo, as its interview does), not
@@ -570,7 +593,7 @@ export async function serve(): Promise<void> {
 
     let stopping = false;
     const stop = async (signal: string): Promise<void> => {
-        if (stopping) return;
+        if (stopping || restarting) return;
         stopping = true;
         emit({ type: "service_stop", signal });
         try { await controller.stop(); } catch (e) {
