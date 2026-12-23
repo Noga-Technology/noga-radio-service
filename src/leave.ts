@@ -27,17 +27,19 @@ export function parseLeave(req: Record<string, unknown>, lookup: (ieee: string) 
 
 /**
  * The forget op (Phase B of PLAN.md §13): drop one device from herdsman's database without a frame
- * (herdsman's removeFromDatabase(); no Mgmt_Leave_req). For a device that cannot answer a leave
- * (dead, gone). Destructive: refused without yes_forget: true. Same table checks as leave.
+ * (herdsman's removeFromDatabase, no Mgmt_Leave_req). Both hub removal commands use this op.
+ * A retry can ask for proof of absence if the first reply was lost. Plain forget still
+ * refuses an unknown IEEE. Neither form can target the coordinator.
  */
-export function parseForget(req: Record<string, unknown>, lookup: (ieee: string) => KnownDevice | undefined): { device: KnownDevice } | { error: string } {
+export function parseForget(req: Record<string, unknown>, lookup: (ieee: string) => KnownDevice | undefined): { device: KnownDevice } | { absent: string } | { error: string } {
     const { ieee } = req;
     if (typeof ieee !== "string" || !/^0x[0-9a-f]{16}$/.test(ieee)) return { error: "ieee must be a string \"0x\" + 16 lowercase hex digits" };
-    const extra = Object.keys(req).filter((k) => k !== "op" && k !== "ieee" && k !== "yes_forget");
+    const extra = Object.keys(req).filter((k) => k !== "op" && k !== "ieee" && k !== "yes_forget" && k !== "confirm_absent");
     if (extra.length > 0) return { error: `unexpected field(s): ${extra.join(", ")}` };
+    if ("confirm_absent" in req && req.confirm_absent !== true) return { error: "confirm_absent must be true when present" };
     if (req.yes_forget !== true) return { error: "a forget needs \"yes_forget\": true (noga-radio forget <ieee> --yes-forget)" };
     const d = lookup(ieee);
-    if (!d) return { error: `${ieee} is not in this network's device table` };
+    if (!d) return req.confirm_absent === true ? { absent: ieee } : { error: `${ieee} is not in this network's device table` };
     if (d.type === "Coordinator") return { error: `${ieee} is this network's coordinator` };
     return { device: d };
 }
