@@ -29,6 +29,9 @@ Environment=NOGA_RADIO_SOCKET_MODE=0660
 # §28 H3 D-10: backup_create (the network key) answers only this user, by the socket's peer credentials; the group is not enough.
 Environment=NOGA_RADIO_BACKUP_USER=noga-core
 WorkingDirectory=/var/lib/noga/radio/%i
+# UPDATE-SYNC-1 (#3209): the first new service an update starts. The updater before 1.6.6 switches to files that are not
+# on the disk yet; a power cut then leaves them empty. This forces them, waits for it 5 s at most, and never fails a start.
+ExecStartPre=-/bin/sh -c '/usr/bin/sync & n=0; while [ $$n -lt 50 ] && kill -0 $$! 2>/dev/null; do sleep 0.1; n=$$((n+1)); done'
 ExecStart=/opt/noga/node/current/bin/node /opt/noga/radio-service/current/dist/cli.js serve
 ExecStopPost=/bin/rm -rf --one-file-system /run/noga/radio/mem-%i
 StateDirectory=noga/radio/%i

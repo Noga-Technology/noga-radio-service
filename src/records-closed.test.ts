@@ -544,6 +544,92 @@ for (const op of ["leave", "forget"] as const) {
     });
 }
 
+test("#3040 forget fails on the second peer: restart from the complete pre-command database", async () => {
+    const h = new Hub(SERVICE, "second_binding_fails");
+    try {
+        const db = join(h.disk, "database.db");
+        const peer = { cluster: 6, type: "endpoint", deviceIeeeAddress: OCC, endpointID: 1 };
+        writeFileSync(db, oldDatabase().replace('"binds":[{', '"binds":[' + JSON.stringify(peer) + ',{')
+            .replace('"binds":[]', '"binds":[' + JSON.stringify(peer) + ']'));
+        await h.up();
+        const before = readFileSync(db, "utf8");
+        assert.equal(before.split(JSON.stringify(peer)).length, 3);
+        const f = await h.request({ op: "forget", ieee: OCC, yes_forget: true });
+        assert.equal(f.ok, false);
+        assert.equal(readFileSync(db, "utf8"), before);
+        assert.equal(f.saved, false);
+        assert.equal(f.frames_sent, 0);
+        assert.equal(await h.exitCode(), 75);
+        h.control = "none";
+        await h.up();
+        const devices = (await h.request({ op: "status" })).devices as { ieee: string }[];
+        assert.ok(devices.some(d => d.ieee === OCC));
+        assert.equal(await h.stop(), 0);
+        assert.equal(readFileSync(db, "utf8"), before);
+    } finally { h.done(); }
+});
+
+test("#3040 forget retry confirms durable absence after a lost reply, with no device frame", async () => {
+    const h = new Hub();
+    try {
+        await h.up();
+        const req = { op: "forget", ieee: OCC, yes_forget: true };
+        assert.equal((await h.request(req)).ok, true);
+        await h.kill();
+        h.control = "enospc:command";
+        await h.up();
+        const refused = await h.request({ ...req, confirm_absent: true });
+        assert.deepEqual([refused.ok, refused.saved, refused.already_absent], [false, false, undefined]);
+        await h.kill();
+        h.control = "none";
+        await h.up();
+        const devices = (await h.request({ op: "status" })).devices as { ieee: string }[];
+        assert.ok(!devices.some(d => d.ieee === OCC));
+        const before = h.counter;
+        const f = await h.request({ ...req, confirm_absent: true });
+        assert.deepEqual([f.ok, f.ieee, f.already_absent, f.saved, f.frames_sent], [true, OCC, true, true, 0]);
+        await h.state();
+        assert.equal(h.counter, before);
+        assert.equal(await h.stop(), 0);
+        assert.ok(!readFileSync(join(h.disk, "database.db"), "utf8").includes(OCC));
+    } finally { h.done(); }
+});
+
+test("#3040 herdsman emits only an announcement for the repeat join in the open window", async () => {
+    const h = new Hub();
+    try {
+        await h.up();
+        assert.equal((await h.request({ op: "forget", ieee: OCC, yes_forget: true })).ok, true);
+        const events = () => h.stream.filter(l => l.ieee === OCC && ["device_joined", "device_announce"].includes(String(l.type))).map(l => l.type);
+        await h.feed("join_then_announce");
+        assert.deepEqual(events(), ["device_joined", "device_announce"]);
+        assert.equal((await h.request({ op: "permit_join", seconds: 60 })).ok, true);
+        await h.feed("join_then_announce");
+        assert.deepEqual(events(), ["device_joined", "device_announce", "device_announce"]);
+        assert.equal(await h.stop(), 0);
+    } finally { h.done(); }
+});
+
+test("forget removes peer bindings and the device from disk without transmitting", async () => {
+    const h = new Hub();
+    try {
+        const db = join(h.disk, "database.db");
+        const peer = { cluster: 6, type: "endpoint", deviceIeeeAddress: OCC, endpointID: 1 };
+        const original = oldDatabase();
+        writeFileSync(db, original.replace('"binds":[{', '"binds":[' + JSON.stringify(peer) + ',{'));
+        await h.up();
+        await h.state();
+        const before = h.counter;
+        const f = await h.request({ op: "forget", ieee: OCC, yes_forget: true });
+        assert.deepEqual([f.ok, f.removed_from_database, f.frames_sent], [true, true, 0]);
+        await h.state();
+        assert.equal(h.counter, before);
+        assert.equal(readFileSync(db, "utf8").includes(OCC), false);
+        assert.match(readFileSync(db, "utf8"), /"deviceIeeeAddress":/); // unrelated coordinator binding
+        assert.equal(await h.stop(), 0);
+    } finally { h.done(); }
+});
+
 test("F1, the normal path: a leave and a forget whose saves succeed answer ok with removed_from_database, and the disk no longer lists the device", { timeout: 60_000 }, async () => {
     const h = new Hub();
     try {

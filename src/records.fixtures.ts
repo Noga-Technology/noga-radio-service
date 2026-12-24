@@ -134,8 +134,18 @@ export class FakeAdapter extends EventEmitter {
     /** The network's truth: which device answers an IEEE address request at an address. */
     readonly truth = new Map<number, string>(Object.entries(NWK).map(([ieee, nwk]) => [nwk, ieee]));
 
-    constructor(frameCounter = FRAME_COUNTER_START, readonly coordinator = COORD) { super(); this.frameCounter = frameCounter; }
-    async start(): Promise<"resumed"> { return "resumed"; }
+    constructor(
+        frameCounter = FRAME_COUNTER_START,
+        readonly coordinator = COORD,
+        private readonly startError?: "EBUSY" | "ENOENT",
+    ) { super(); this.frameCounter = frameCounter; }
+
+    async start(): Promise<"resumed"> {
+        if (this.startError) {
+            throw Object.assign(new Error(`${this.startError}: opening synthetic coordinator port`), { code: this.startError });
+        }
+        return "resumed";
+    }
     async stop(): Promise<void> { this.transport.emit("close"); }
     async getCoordinatorIEEE(): Promise<string> { return this.coordinator; }
     async getCoordinatorVersion(): Promise<Record<string, unknown>> { return { type: "zStack3x0", meta: { transportrev: 2, product: 1, majorrel: 2, minorrel: 7, maintrel: 1, revision: 20240710 } }; }
