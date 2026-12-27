@@ -19,7 +19,7 @@
 // ember renames a foreign one aside). Nothing here talks to the coordinator.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ADAPTERS, type AdapterKind } from "./adapters.js";
 import { StateStore } from "./state-store.js";
@@ -76,7 +76,15 @@ export function readRadioBackup(dataDir: string, adapter: AdapterKind, herdsman:
     for (const f of BACKUP_FILES) {
         const p = join(dataDir, f);
         if (!existsSync(p)) return { error: `${p} does not exist; nothing to back up yet` };
-        const b = readFileSync(p);
+        const st = lstatSync(p);
+        if (!st.isFile() || st.nlink !== 1) return { error: "backup requires regular instance files" };
+        const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW);
+        let b: Buffer;
+        try {
+            const opened = fstatSync(fd);
+            if (st.ino !== opened.ino || st.dev !== opened.dev || opened.nlink !== 1) return { error: "instance file changed" };
+            b = readFileSync(fd);
+        } finally { closeSync(fd); }
         files[f] = b.toString("base64");
         sums[f] = sha(b);
     }
@@ -123,6 +131,12 @@ export function consistent(networkJson: Buffer, coordinatorBackup: Buffer): { ne
 export function checkRadioBackup(b: unknown, adapter: AdapterKind): { backup: RadioBackup; files: Record<BackupFile, Buffer> } | { error: string } {
     if (!b || typeof b !== "object") return { error: "not a backup object" };
     const o = b as Partial<RadioBackup>;
+    // Reject extra files, digests and destination fields even when the three
+    // expected files are present and valid (DURABLE-STATE-1 lines 24–26).
+    const fixed = (v: unknown, keys: readonly string[]) => v && typeof v === "object" && !Array.isArray(v)
+        && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+    if (!fixed(b, ["format", "version", "adapter", "herdsman", "files", "sha256"]) || typeof o.herdsman !== "string"
+        || !fixed(o.files, BACKUP_FILES) || !fixed(o.sha256, BACKUP_FILES)) return { error: "unexpected radio backup contents" };
     if (o.format !== BACKUP_FORMAT || o.version !== BACKUP_VERSION) return { error: `not a ${BACKUP_FORMAT} version ${BACKUP_VERSION}` };
     if (typeof o.adapter !== "string" || !(ADAPTERS as readonly string[]).includes(o.adapter)) return { error: `unknown coordinator family ${JSON.stringify(o.adapter)}` };
     if (o.adapter !== adapter) return { error: `the backup is from a ${o.adapter} coordinator and this instance is ${adapter}: a restore needs the same coordinator family (keys and counters are kept in each family's own layout)` };
@@ -171,6 +185,10 @@ export function advanceFrameCounters(text: string, margin = FRAME_COUNTER_MARGIN
 export function restoreRadioBackup(dataDir: string, raw: unknown, adapter: AdapterKind, margin = FRAME_COUNTER_MARGIN): { result: RestoreResult } | { error: string } {
     const checked = checkRadioBackup(raw, adapter);
     if ("error" in checked) return checked;
+    if (lstatSync(dataDir, { throwIfNoEntry: false })?.isSymbolicLink()) return { error: "linked instance directory" };
+    for (const f of BACKUP_FILES) {
+        if (lstatSync(join(dataDir, f), { throwIfNoEntry: false })?.isSymbolicLink()) return { error: "linked instance file" };
+    }
     for (const f of ["network.json", "coordinator_backup.json"] as const) {
         if (existsSync(join(dataDir, f))) return { error: `${join(dataDir, f)} already exists: a restore never replaces a network; nothing written` };
     }

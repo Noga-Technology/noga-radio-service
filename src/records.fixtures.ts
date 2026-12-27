@@ -73,7 +73,7 @@ export type Feed =
 
 let tsn = 0;
 /** AF_INCOMING_MSG (0x44 0x81) with a ZCL frame, and herdsman's ZclPayload for it. */
-function zcl(ieee: string, endpoint: number, cluster: number, frame: number[], nwk = NWK[ieee]!): Feed {
+export function zcl(ieee: string, endpoint: number, cluster: number, frame: number[], nwk = NWK[ieee]!): Feed {
     const data = [0x00, 0x00, ...le16(cluster), ...le16(nwk), endpoint, 0x01, 0x00, 0x50, 0x00, 0x01, 0x02, 0x03, 0x04, 0x00, frame.length, ...frame, ...le16(nwk), 0x1d];
     const buf = Buffer.from(frame);
     let header: unknown;
@@ -134,8 +134,18 @@ export class FakeAdapter extends EventEmitter {
     /** The network's truth: which device answers an IEEE address request at an address. */
     readonly truth = new Map<number, string>(Object.entries(NWK).map(([ieee, nwk]) => [nwk, ieee]));
 
-    constructor(frameCounter = FRAME_COUNTER_START, readonly coordinator = COORD) { super(); this.frameCounter = frameCounter; }
-    async start(): Promise<"resumed"> { return "resumed"; }
+    constructor(
+        frameCounter = FRAME_COUNTER_START,
+        readonly coordinator = COORD,
+        private readonly startError?: "EBUSY" | "ENOENT",
+    ) { super(); this.frameCounter = frameCounter; }
+
+    async start(): Promise<"resumed"> {
+        if (this.startError) {
+            throw Object.assign(new Error(`${this.startError}: opening synthetic coordinator port`), { code: this.startError });
+        }
+        return "resumed";
+    }
     async stop(): Promise<void> { this.transport.emit("close"); }
     async getCoordinatorIEEE(): Promise<string> { return this.coordinator; }
     async getCoordinatorVersion(): Promise<Record<string, unknown>> { return { type: "zStack3x0", meta: { transportrev: 2, product: 1, majorrel: 2, minorrel: 7, maintrel: 1, revision: 20240710 } }; }

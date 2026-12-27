@@ -63,3 +63,14 @@ test("F5: a dst_nwk not in this network's device table is refused, like leave", 
     assert.equal((parseZdo({ op: "zdo", dst_nwk: "0x2d9b", cluster_id: 2, payload_hex: "9b2d" }, (n) => table.has(n)) as { request: { name: string } }).request.name, "Node_Desc_req");
     assert.deepEqual(parseZdo({ op: "zdo", dst_nwk: "0x1234", cluster_id: 2, payload_hex: "3412" }, (n) => table.has(n)), { error: "0x1234 is not in this network's device table" });
 });
+
+test("#3754: a NWK_addr_req asks the whole network for the short address of one device in the table, and nothing else", () => {
+    const has = { ...ctx, has: (ieee: string): boolean => ieee === DEV }, ask = (o: Record<string, unknown> = {}, c: Parameters<typeof parseZdo>[2] = has) =>
+        parseZdo({ op: "zdo", dst_nwk: "0xfffd", cluster_id: 0x0000, payload_hex: `${le(DEV)}0000`, ...o }, () => false, c);
+    assert.deepEqual(ask(), { request: { dst_nwk: 0xfffd, cluster_id: 0, name: "NWK_addr_req", payload: Buffer.from(`${le(DEV)}0000`, "hex") } });
+    for (const dst_nwk of ["0x2d9b", "0x0000", "0xffff", "0xfffc"]) assert.match((ask({ dst_nwk }) as { error: string }).error, /goes to 0xfffd/);
+    for (const payload_hex of [le(DEV), `${le(DEV)}0100`, `${le(DEV)}0001`, `00${le(DEV)}0000`, undefined]) assert.match((ask({ payload_hex }) as { error: string }).error, /takes 10 payload bytes/);
+    assert.equal((ask({ payload_hex: `${le(COORD)}0000` }) as { error: string }).error, `${COORD} is not in this network's device table`);
+    assert.match((ask({}, ctx) as { error: string }).error, /is not in this network's device table/);
+    assert.match((ask({ tsn: 1 }) as { error: string }).error, /unexpected field/);
+});
