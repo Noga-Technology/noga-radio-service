@@ -14,6 +14,38 @@ export interface SendRequest {
     profile_id: number;
     cluster_id: number;
     payload: Buffer;
+    fence?: Fence;
+}
+
+/** What became of a send at the coordinator: it took the frame, it never got it (or refused it), or its answer was lost. */
+export type Handoff = "sent" | "not_sent" | "unknown";
+/** Why a send may no longer leave (docs/protocol.md, "A send that waited too long"). */
+export type Withdrawn = "expired" | "cancelled" | "connection_closed" | "not_written";
+
+/** SEND-EXPIRY-1 (#3238): a send's right to leave. `refusal` is asked in the same act as the write to the coordinator. */
+export interface Fence {
+    /** Why it may no longer leave, or null. */
+    refusal(): Withdrawn | null;
+    /** True from the moment the frame is written; false for ever when it was refused. */
+    wrote: boolean;
+    /** Called in the same act as the write. */
+    writing?(): void;
+    /** Stop and Off: not behind the device's earlier send. */
+    urgent: boolean;
+    /** It has an expiry of its own: no other limit ends its wait. */
+    limited: boolean;
+    /** What became of it; the first call counts. */
+    handed(result: Handoff): void;
+}
+
+/** The optional fields of a `send` that say how long it may wait. All absent: as before #3238. */
+export interface WaitTerms { id: string | null; expires: number; urgent: boolean }
+export function parseWait(req: Record<string, unknown>): WaitTerms | { error: string } {
+    const { id, expires_mono_ms: at, urgent } = req;
+    if (id !== undefined && (typeof id !== "string" || id.length < 1 || id.length > 64)) return { error: "id must be a string of 1..64 characters" };
+    if (at !== undefined && (typeof at !== "number" || !Number.isFinite(at))) return { error: "expires_mono_ms must be a number (this boot's monotonic clock, ms)" };
+    if (urgent !== undefined && typeof urgent !== "boolean") return { error: "urgent must be true or false" };
+    return { id: id ?? null, expires: at ?? Infinity, urgent: urgent === true };
 }
 
 const isInt = (v: unknown, lo: number, hi: number): v is number => typeof v === "number" && Number.isInteger(v) && v >= lo && v <= hi;

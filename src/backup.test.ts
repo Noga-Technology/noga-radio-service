@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, unlinkSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FRAME_COUNTER_LIMIT, FRAME_COUNTER_MARGIN, advanceFrameCounters, checkRadioBackup, readRadioBackup, restoreRadioBackup, type RadioBackup } from "./backup.js";
@@ -266,4 +266,34 @@ test("D-7: a coordinator that already holds the backup's network: herdsman's z-s
     k2.key = Buffer.from([...KEY].reverse());
     z.osal.set(C.NvItemsIds.NWK_ACTIVE_KEY_INFO!, k2.serialize("aligned"));
     assert.notEqual(await (await managerOn(fresh, z)).determineStrategy(), "startup");
+});
+
+for (const dir of ["witness", "noga-core-witness", "noga-cloud-link-witness"])
+test("D-3182 fixed radio file list, older backup cannot replace or seed " + dir, () => {
+    const source = dataDir();
+    writeFileSync(join(source, "head"), "old-pin");
+    const result = readRadioBackup(source, "zstack", "11.1.1");
+    assert.ok("backup" in result);
+    const b = result.backup;
+    assert.doesNotMatch(JSON.stringify(b), /head|old-pin/);
+    unlinkSync(join(source, "database.db"));
+    symlinkSync("head", join(source, "database.db"));
+    assert.ok("error" in readRadioBackup(source, "zstack", "11.1.1"));
+    for (const present of [true, false]) {
+        const base = mkdtempSync(join(tmpdir(), "radio-exclusion-"));
+        const fresh = join(base, "usb0"), witness = join(base, dir);
+        if (present) { mkdirSync(witness); writeFileSync(join(witness, "head"), "new-pin"); }
+        for (const bad of [
+            { ...b, head: "old-pin" }, { ...b, destination: witness },
+            { ...b, files: { ...b.files, [`../${dir}/head`]: "bad" } },
+            { ...b, sha256: { ...b.sha256, "guard": "bad" } },
+        ]) {
+            assert.ok("error" in checkRadioBackup(bad, "zstack"));
+            assert.ok("error" in restoreRadioBackup(fresh, bad, "zstack"));
+            assert.equal(existsSync(fresh), false);
+        }
+        assert.ok("result" in restoreRadioBackup(fresh, b, "zstack"));
+        if (present) assert.equal(readFileSync(join(witness, "head"), "utf8"), "new-pin");
+        else assert.equal(existsSync(witness), false);
+    }
 });

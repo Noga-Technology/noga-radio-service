@@ -17,11 +17,14 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { tapFrames, type Transport, type Line } from "./tap.js";
 import { tapEzsp, type AshLike } from "./tap-ember.js";
 import { tapSlip } from "./tap-deconz.js";
-import { stamp, type Stamp } from "./stamp.js";
-import { parseSend, type SendRequest } from "./send.js";
+import { DOOR_LOCK, type Locks } from "./door-lock.js";
+import { monoMs, stamp, type Stamp } from "./stamp.js";
+import { parseSend, parseWait, type SendRequest } from "./send.js";
+import { Sends, WITHDRAWN_TEXT } from "./fence.js";
 import { OPS, parseForget, parseLeave } from "./leave.js";
 import { parseZdo, zdoPayload } from "./zdo.js";
 import { transportOptions, type AdapterKind } from "./adapters.js";
+import { watchAntenna, type Alive } from "./alive.js";
 import { sendDeconz, sendEmber, sendZstack, type DeconzLike, type EmberLike, type SendOutcome, type ZStackLike } from "./senders.js";
 import * as paths from "./paths.js";
 import { backupInfo } from "./paths.js";
@@ -62,13 +65,15 @@ const AdapterModule = require("zigbee-herdsman/dist/adapter/adapter.js") as {
 const DATA_CONFIRM_WAIT_MS = 10000;
 
 /** What the service touches of herdsman's adapter object, whichever adapter it is. */
-type HerdsmanAdapter = { transport: Transport; hasZdoMessageOverhead: boolean } & Partial<ZStackLike> & Partial<EmberLike & { ezsp: { ash: AshLike; version: number } }> & Partial<DeconzLike>;
+type HerdsmanAdapter = { transport: Transport; hasZdoMessageOverhead: boolean } & Partial<ZStackLike> & Partial<EmberLike & { ezsp: { ash: AshLike; version: number; ezspNop(): Promise<unknown> } }> & Partial<DeconzLike>;
 
 interface NetworkConfig { panID: number; extendedPanID: number[]; networkKey: number[]; channel: number }
 
 const backlog: string[] = [];
 const subscribers = new Set<Socket>();
 let events: EventsWriter | null = null;
+/** SEND-EXPIRY-1 (#3238): the sends that have not left yet. */
+const sends = new Sends(monoMs);
 
 /** One stream line: to the memory backlog and to every subscriber on the socket. Nothing else (no stdout). */
 function emit(line: Line): Stamp {
@@ -204,7 +209,17 @@ export async function serve(): Promise<void> {
         error: (_m, ns) => { events?.library("error", ns); },
     });
 
+    // What herdsman's own table says, for the rule on a door lock's messages (door-lock.ts, os #3280).
+    const locks: Locks = {
+        maker: (source, ieee) => (ieee !== null ? controller.getDeviceByIeeeAddr(ieee) : source !== null ? controller.getDeviceByNetworkAddress(Number(source)) : undefined)?.manufacturerName ?? null,
+        any: () => controller.getDevicesIterator((d) => d.endpoints.some((e) => e.inputClusters.includes(DOOR_LOCK))).next().done !== true,
+    };
+
     let adapter: HerdsmanAdapter | null = null;
+    /** RADIO-HUNG-1 (#3896): whether the coordinator still answers (alive.ts); `sending`: the sends on their way, which no question disturbs. */
+    let alive: Alive | null = null;
+    let sending = 0;
+    let portClosed = false;
     const originalCreate = AdapterModule.Adapter.create.bind(AdapterModule.Adapter);
     AdapterModule.Adapter.create = async (...args: unknown[]) => {
         // From here a frame can arrive: library text is no longer written, it could be one a report caused.
@@ -213,14 +228,16 @@ export async function serve(): Promise<void> {
         adapter = a;
         // Each tap emits the adapter's own frames, after its link layer is undone (docs/protocol.md, frame).
         if (kind === "zstack") {
-            tapFrames(a.transport, (l) => emit(l.type === "frame" ? { ...l, adapter: "zstack" } : l));
+            tapFrames(a.transport, (l) => emit(l.type === "frame" ? { ...l, adapter: "zstack" } : l), locks);
         } else if (kind === "ember") {
             const ezsp = a.ezsp!;
-            tapEzsp(ezsp.ash, () => ezsp.version, emit);
+            tapEzsp(ezsp.ash, () => ezsp.version, emit, locks);
             a.transport.on("close", (e?: unknown) => emit({ type: "port_closed", error: e ? String(e) : null }));
         } else {
-            tapSlip(a.transport, emit);
+            tapSlip(a.transport, emit, locks);
         }
+        a.transport.on("close", () => { portClosed = true; });
+        alive = watchAntenna(kind, a, emit, () => sending > 0);
         return a;
     };
 
@@ -242,12 +259,16 @@ export async function serve(): Promise<void> {
     });
 
     let started: string | null = null;
+    // No later command, pairing event or clean stop may flush a partial edit while
+    // failClosed is waiting for the refusal to reach its socket.
+    let restarting = false;
 
     /**
      * The library's copies to disk, closed, at one of the four triggers (state-store.ts). False when they were not saved;
      * the failure is an event, and every caller acts on the false (REVIEW-663 F1: an event is not a refusal).
      */
     function persist(trigger: Trigger, o: { onlyAbsent?: boolean } = {}): boolean {
+        if (restarting) return false;
         try {
             store.persist(trigger, o);
             return true;
@@ -283,12 +304,17 @@ export async function serve(): Promise<void> {
      * still lists the device, as the reply said. It never goes on with a memory the disk does not hold.
      */
     function failClosed(sock: Socket, op: "leave" | "forget", line: Line): void {
+        restarting = true;
         ev("command", { op, result: "refused" });
         ev("service_stop", { reason: "exit", exit_code: EXIT_NOT_SAVED });
         const exit = (): never => process.exit(EXIT_NOT_SAVED);
         sock.write(JSON.stringify({ v: PROTOCOL_VERSION, ...line, ...stamp() }) + "\n", exit);
         setTimeout(exit, 1000);
     }
+
+    // herdsman keeps the last value of every attribute a device sends, and writes them to its memory copy. Of a door lock it
+    // keeps none: one of them can be the code that opened the door (door-lock.ts). This event comes in the same step.
+    controller.on("message", (d) => { delete d.endpoint.clusters.closuresDoorLock; });
 
     // A pairing's own events while core's join window is open (trigger c); a device that joined in the window keeps the
     // trigger until its interview ends. Anything else (an address a device's frame brings, an announce, a leave) waits
@@ -317,6 +343,8 @@ export async function serve(): Promise<void> {
     controller.on("deviceLeave", (d) => emit({ type: "device_leave", ieee: d.ieeeAddr, origin: "herdsman" }));
     controller.on("deviceNetworkAddressChanged", (d) => emit({ type: "device_nwk_address_changed", ...ieeeNwk(d.device), origin: "herdsman" }));
     controller.on("adapterDisconnected", () => {
+        // ember: herdsman gave up on a command that nobody answered. A port that closed is another matter, and has its own line.
+        if (!portClosed) alive?.ended();
         emit({ type: "adapter_disconnected", origin: "herdsman" });
         ev("link", { state: "down" });
         ev("service_stop", { reason: "exit", exit_code: 1 });
@@ -327,8 +355,10 @@ export async function serve(): Promise<void> {
         let buf = "";
         sock.on("error", () => subscribers.delete(sock));
         sock.on("close", () => subscribers.delete(sock));
-        sock.on("data", (chunk) => {
-            buf += chunk.toString("utf8");
+        sock.setEncoding("utf8");
+        sock.on("data", (chunk: string) => {
+            buf += chunk;
+            if (!chunk.includes("\n")) return;
             let nl: number;
             while ((nl = buf.indexOf("\n")) >= 0) {
                 const text = buf.slice(0, nl).trim();
@@ -339,6 +369,10 @@ export async function serve(): Promise<void> {
     });
 
     async function handle(sock: Socket, text: string): Promise<void> {
+        if (restarting) {
+            sock.end();
+            return;
+        }
         let req: { op?: string; seconds?: unknown } & Record<string, unknown>;
         try { req = JSON.parse(text); } catch { return reply(sock, { type: "reply", ok: false, error: "not json" }); }
         const op = (RADIO_OPS as readonly string[]).includes(req.op as string) ? req.op as (typeof RADIO_OPS)[number] : null;
@@ -349,7 +383,7 @@ export async function serve(): Promise<void> {
                     subscribers.add(sock);
                     return;
                 case "status": {
-                    const base = { type: "status", network_start: started, port: paths.serialPath, transport: paths.transport, adapter: kind, backup: backupInfo(), herdsman: herdsmanVersion, ops: OPS };
+                    const base = { type: "status", network_start: started, port: paths.serialPath, transport: paths.transport, adapter: kind, backup: backupInfo(), herdsman: herdsmanVersion, ops: OPS, antenna: alive?.view() ?? { last_heard_mono_ms: null, silent: null } };
                     if (!started) return reply(sock, { ...base, ok: true });
                     const [coordinator, network] = await Promise.all([controller.getCoordinatorVersion(), controller.getNetworkParameters()]);
                     const devices = [...controller.getDevicesIterator()].map((d) => ({
@@ -388,24 +422,44 @@ export async function serve(): Promise<void> {
                         ev("command", { op: "send", result: "refused" });
                         return reply(sock, { type: "reply", op: "send", ok: false, error: "network not started" });
                     }
+                    const terms = parseWait(req);
+                    if ("error" in terms || (terms.id !== null && sends.has(terms.id))) {
+                        ev("command", { op: "send", result: "refused" });
+                        return reply(sock, { type: "reply", op: "send", ok: false, error: "error" in terms ? terms.error : "a send with this id is waiting" });
+                    }
                     if (!save("command")) return refusedUnsaved(sock, "send");
                     const r = parsed.request;
                     const request = emit({
                         type: "command", op: "send", dst_nwk: req.dst_nwk, dst_endpoint: r.dst_endpoint, src_endpoint: r.src_endpoint,
                         profile_id: r.profile_id, cluster_id: r.cluster_id, payload_hex: r.payload.toString("hex"),
                     });
-                    const out = await sendRaw(adapter, r);
-                    const result = { op: "send", request, aps_trans_id: out.aps_trans_id, data_confirm: out.data_confirm, data_confirm_wait_ms: DATA_CONFIRM_WAIT_MS };
-                    if (out.error !== undefined) {
-                        emit({ type: "error", where: "op send", message: out.error, request_seq: request.seq });
+                    const to = adapter;
+                    sending += 1;
+                    const { out, handoff, reason, written } = await sends.run(terms, () => sock.destroyed || sock.readableEnded, (fence) => sendRaw(to, { ...r, fence })).finally(() => { sending -= 1; });
+                    // A frame that was not written has no id and no confirm: the coordinator never saw it.
+                    const wrote = reason === null ? out : null;
+                    const result = {
+                        op: "send", request, aps_trans_id: wrote?.aps_trans_id ?? null, data_confirm: wrote?.data_confirm ?? null, data_confirm_wait_ms: DATA_CONFIRM_WAIT_MS,
+                        handoff, handoff_reason: reason, written_mono_ms: written,
+                    };
+                    // The coordinator said nothing of the frame, neither that it took it nor a confirm: deCONZ's driver gives no error for that.
+                    const lost = handoff === "unknown" && result.data_confirm === null ? "the coordinator did not answer the request: whether the frame left is not known" : undefined;
+                    const error = reason !== null ? WITHDRAWN_TEXT[reason] : out?.error ?? lost;
+                    if (error !== undefined) {
+                        emit({ type: "error", where: "op send", message: error, request_seq: request.seq });
                         ev("error", { where: "op_send", code: "send_failed" });
                         ev("command", { op: "send", result: "refused" });
-                        return reply(sock, { type: "reply", ok: false, ...result, error: out.error });
+                        return reply(sock, { type: "reply", ok: false, ...result, error });
                     }
                     // The frame was handed to the radio: its reply is the transmission's own result. The records were
                     // saved before it; a send changes nothing herdsman keeps.
-                    ev("command", { op: "send", result: out.data_confirm === null ? "timeout" : "ok" });
+                    ev("command", { op: "send", result: result.data_confirm === null ? "timeout" : "ok" });
                     return reply(sock, { type: "reply", ok: true, ...result });
+                }
+                case "cancel": {
+                    // SEND-EXPIRY-1: ends a send that waits. It reads nothing, saves nothing and sends nothing; the send answers for itself.
+                    if (typeof req.id !== "string" || req.id.length < 1 || req.id.length > 64) return reply(sock, { type: "reply", op: "cancel", ok: false, error: "id must be a string of 1..64 characters" });
+                    return reply(sock, { type: "reply", op: "cancel", ok: true, id: req.id, cancelled: sends.cancel(req.id) });
                 }
                 case "leave": {
                     // A3: herdsman's removeFromNetwork() (Mgmt_Leave_req without rejoin, then its database entry). One reply.
@@ -456,21 +510,35 @@ export async function serve(): Promise<void> {
                         return reply(sock, { type: "reply", op: "forget", ok: false, ieee: req.ieee ?? null, error: parsed.error });
                     }
                     if (!save("command")) return refusedUnsaved(sock, "forget");
-                    const request = emit({ type: "command", op: "forget", ieee: parsed.device.ieee, nwk: parsed.device.nwk });
+                    const ieee = "absent" in parsed ? parsed.absent : parsed.device.ieee;
+                    const request = emit({ type: "command", op: "forget", ieee, nwk: "absent" in parsed ? null : parsed.device.nwk });
                     try {
-                        controller.getDeviceByIeeeAddr(parsed.device.ieee)!.removeFromDatabase();
+                        const device = controller.getDeviceByIeeeAddr(ieee);
+                        // Peer endpoints own their outgoing bindings. Edit only the local copies,
+                        // including unresolved targets. An over-the-air unbind would send a frame.
+                        for (const peer of controller.getDevicesIterator()) {
+                            if (peer === device) continue;
+                            for (const ep of peer.endpoints) {
+                                const binds = ep.toDatabaseRecord().binds as Parameters<typeof ep.saveBindings>[0];
+                                const keep = binds.filter(b => b.type !== "endpoint" || b.deviceIeeeAddress !== ieee);
+                                if (keep.length !== binds.length) ep.saveBindings(keep);
+                            }
+                        }
+                        device?.removeFromDatabase(true); // discard the cached pairing as well
+                        pairing.delete(ieee);
                     } catch (e) {
                         emit({ type: "error", where: "op forget", message: (e as Error).message, request_seq: request.seq });
                         ev("error", { where: "op_forget", code: "forget_failed" });
-                        save("command");
-                        ev("command", { op: "forget", result: "refused" });
-                        return reply(sock, { type: "reply", op: "forget", ok: false, request, ieee: parsed.device.ieee, error: (e as Error).message });
+                        // A peer or group may already have changed in herdsman's memory copy.
+                        // Discard it and restart from the pre-command save.
+                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee, frames_sent: 0, saved: false, error: "local edit failed; restarting from the pre-command database" });
                     }
                     if (!save("command")) {
-                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee: parsed.device.ieee, frames_sent: 0, saved: false, error: NOT_SAVED_AFTER });
+                        return failClosed(sock, "forget", { type: "reply", op: "forget", ok: false, request, ieee, frames_sent: 0, saved: false, error: NOT_SAVED_AFTER });
                     }
                     ev("command", { op: "forget", result: "ok" });
-                    return reply(sock, { type: "reply", op: "forget", ok: true, request, ieee: parsed.device.ieee, removed_from_database: true, frames_sent: 0 });
+                    const result = "absent" in parsed ? { already_absent: true, saved: true } : { removed_from_database: true };
+                    return reply(sock, { type: "reply", op: "forget", ok: true, request, ieee, ...result, frames_sent: 0 });
                 }
                 case "zdo": {
                     // F2: one ZDO request through herdsman's own ZDO path (adapter.sendZdo, as its interview does), not
@@ -478,6 +546,7 @@ export async function serve(): Promise<void> {
                     const parsed = parseZdo(req, (nwk) => controller.getDeviceByNetworkAddress(nwk) !== undefined, {
                         ieeeOf: (nwk) => controller.getDeviceByNetworkAddress(nwk)?.ieeeAddr ?? null,
                         coordinatorIeee: () => controller.getDevicesByType("Coordinator")[0]?.ieeeAddr ?? null,
+                        has: (ieee) => controller.getDeviceByIeeeAddr(ieee) !== undefined,
                     });
                     if ("error" in parsed) {
                         ev("command", { op: "zdo", result: "refused" });
@@ -570,8 +639,9 @@ export async function serve(): Promise<void> {
 
     let stopping = false;
     const stop = async (signal: string): Promise<void> => {
-        if (stopping) return;
+        if (stopping || restarting) return;
         stopping = true;
+        alive?.stop();
         emit({ type: "service_stop", signal });
         try { await controller.stop(); } catch (e) {
             emit({ type: "error", where: "stop", message: (e as Error).message });
@@ -597,6 +667,8 @@ export async function serve(): Promise<void> {
     try {
         started = await controller.start();
     } catch (e) {
+        // A port that never opened was never written to. deCONZ's driver closes the port itself when a start gets no answer, so its close says nothing here.
+        (alive as Alive | null)?.ended();
         emit({ type: "error", where: "network_start", message: (e as Error).message });
         refuse("network_start", codeOf(e, "start_failed"), 1);
     }
@@ -618,5 +690,6 @@ export async function serve(): Promise<void> {
         coordinator: await controller.getCoordinatorVersion(),
         backup: backupInfo(),
     });
+    (alive as Alive | null)?.started();
     ev("link", { state: "up" });
 }

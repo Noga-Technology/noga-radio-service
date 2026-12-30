@@ -15,13 +15,19 @@
 // or one of the faults of REVIEW-663 F1 (os #687), each of which the service must meet by failing closed:
 //   enospc:<trigger>[:<n>]  the state store's save at that trigger fails (ENOSPC) from its n-th call on (default the first)
 //   dbsave_fails            herdsman's databaseSave throws once the service has started (the model cannot reach memory)
+//   second_binding_fails    the second peer edit throws after the first has changed memory
+//
+// or a synthetic Z-Stack startup fault (RAD-01B). With no fault the adapter resumes as usual.
+//   port_busy     Adapter.start() rejects with EBUSY
+//   port_missing  Adapter.start() rejects with ENOENT
+//   hung_start    the port opens and takes a ping, nothing ever comes back, and Adapter.start() rejects after 11 s (#3896)
 
 import { createRequire } from "node:module";
 import { Socket } from "node:net";
 import { copyFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FakeAdapter, HELD, MEMBERSHIP, feed, FRAME_COUNTER_START } from "./records.fixtures.js";
+import { FakeAdapter, HELD, MEMBERSHIP, OCC, OCC_MOVED, feed, zcl, FRAME_COUNTER_START, mt } from "./records.fixtures.js";
 
 const [serviceModule, wallArg, control = "none"] = process.argv.slice(2);
 if (!serviceModule || !wallArg) {
@@ -89,8 +95,21 @@ const AdapterModule = req("zigbee-herdsman/dist/adapter/adapter.js") as { Adapte
 /** herdsman's logger as the service set it: looked up at each call (setLogger replaces the module's export). */
 const loggerModule = req("zigbee-herdsman/dist/utils/logger") as { logger: { error: (m: string, ns: string) => void } };
 let adapter: FakeAdapter | null = null;
+const startError = control === "port_busy" ? "EBUSY" : control === "port_missing" ? "ENOENT" : undefined;
 AdapterModule.Adapter.create = async () => {
-    adapter = new FakeAdapter(Number(process.env.NOGA_TEST_FRAME_COUNTER ?? FRAME_COUNTER_START), process.env.NOGA_TEST_COORD_IEEE || undefined);
+    adapter = new FakeAdapter(
+        Number(process.env.NOGA_TEST_FRAME_COUNTER ?? FRAME_COUNTER_START),
+        process.env.NOGA_TEST_COORD_IEEE || undefined,
+        startError,
+    );
+    if (control === "hung_start") {
+        const a = adapter;
+        a.start = async () => {
+            a.transport.write(mt(0x21, 0x01, []));
+            await new Promise((r) => setTimeout(r, 11_000));
+            throw new Error("Failed to connect to the adapter (synthetic)");
+        };
+    }
     return adapter;
 };
 
@@ -134,6 +153,14 @@ if (control === "disk_path") {
         if (t === trigger && (calls += 1) >= Number(nth)) throw Object.assign(new Error("no space left on device (synthetic)"), { code: "ENOSPC" });
         return persist.call(this, t, ...a);
     };
+} else if (control === "second_binding_fails") {
+    const Endpoint = req("zigbee-herdsman/dist/controller/model/endpoint.js").default;
+    const save = Endpoint.prototype.saveBindings;
+    let edits = 0;
+    Endpoint.prototype.saveBindings = function (binds: unknown[]) {
+        if (armed && ++edits === 2) throw new Error("second peer edit failed");
+        return save.call(this, binds);
+    };
 } else if (control === "dbsave_fails") {
     const { Controller } = req("zigbee-herdsman") as { Controller: { prototype: { databaseSave: (...a: unknown[]) => unknown } } };
     const databaseSave = Controller.prototype.databaseSave;
@@ -141,7 +168,7 @@ if (control === "disk_path") {
         if (armed) throw Object.assign(new Error("no space left on device (synthetic)"), { code: "ENOSPC" });
         return databaseSave.apply(this, a);
     };
-} else if (control !== "none") {
+} else if (control !== "none" && control !== "hung_start" && !startError) {
     process.stderr.write(`unknown control ${control}\n`);
     process.exit(2);
 }
@@ -155,14 +182,31 @@ ctl.on("data", (chunk) => {
     while ((nl = buf.indexOf("\n")) >= 0) {
         const text = buf.slice(0, nl);
         buf = buf.slice(nl + 1);
-        void command(JSON.parse(text) as { op: string; name?: string; times?: number; ms?: number });
+        void command(JSON.parse(text) as Command);
     }
 });
 ctl.on("error", () => undefined);
 const answer = (o: Record<string, unknown>): void => { ctl.write(`${JSON.stringify(o)}\n`); };
 
-async function command(c: { op: string; name?: string; times?: number; ms?: number }): Promise<void> {
+interface Command { op: string; name?: string; times?: number; ms?: number; ieee?: string; nwk?: number; endpoint?: number; cluster?: number; hex?: string }
+async function command(c: Command): Promise<void> {
+    // Bytes the test gives: one ZCL frame of a device, or bytes on the port as they are.
+    if (c.op === "zcl" || c.op === "bytes") {
+        if (!adapter) return answer({ ok: false, error: "no adapter yet" });
+        const bytes = Buffer.from(c.hex!, "hex");
+        if (c.op === "bytes") adapter.transport.emit("data", bytes);
+        else feed(adapter, zcl(c.ieee!, c.endpoint!, c.cluster!, [...bytes], c.nwk), () => undefined);
+        await settle();
+        return answer({ ok: true });
+    }
     if (c.op === "feed") {
+        if (adapter && c.name === "join_then_announce") {
+            adapter.emit("deviceJoined", { ieeeAddr: OCC, networkAddress: OCC_MOVED });
+            await settle();
+            for (const f of MEMBERSHIP.moved!()) if (f.kind === "zdo") feed(adapter, f, () => {});
+            await settle();
+            return answer({ ok: true });
+        }
         const make = HELD[c.name!] ?? MEMBERSHIP[c.name!];
         if (!adapter || !make) return answer({ ok: false, error: !adapter ? "no adapter yet" : `no fixture ${c.name}` });
         for (let i = 0; i < (c.times ?? 1); i += 1) {
